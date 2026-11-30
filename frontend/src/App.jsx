@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Sprout, LayoutDashboard, Scan, Wheat, Lightbulb, History, CloudSun, Menu, Bell, Search, Upload, ArrowUpRight, Leaf, Droplets, Sun, ShieldCheck, CheckCircle2, AlertCircle } from "lucide-react";
 
-const API = import.meta.env.VITE_API_URL || "http://localhost:5000";
+const API = (import.meta.env.VITE_API_URL || "https://smart-krishi-advisor.onrender.com").replace(/\/$/, "");
 const cropCards = [
   { name: "Wheat", season: "Rabi", water: "Moderate", soil: "Loamy soil", icon: "🌾" },
   { name: "Rice", season: "Kharif", water: "High", soil: "Clayey soil", icon: "🌱" },
