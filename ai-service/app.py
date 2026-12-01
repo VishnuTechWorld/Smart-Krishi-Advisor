@@ -1,7 +1,7 @@
 
 import os
 import json
-import urllib.request
+import threading
 from io import BytesIO
 
 import numpy as np
@@ -17,82 +17,78 @@ app = Flask(__name__)
 CORS(app)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
 MODEL_DIR = os.path.join(BASE_DIR, "model")
-os.makedirs(MODEL_DIR, exist_ok=True)
 
 MODEL_PATH = os.path.join(
-    MODEL_DIR, "best_mnv2_pv_original.keras"
+    MODEL_DIR, "plant_disease_model.tflite"
 )
 
 LABELS_PATH = os.path.join(
     MODEL_DIR, "labels_pv_original.json"
 )
 
-MODEL_URL = (
-    "https://huggingface.co/ashikaasriarun/"
-    "MobileNet-V2-PlantVillage/resolve/main/"
-    "best_mnv2_pv_original.keras"
-)
-
 IMG_SIZE = 160
 
-model = None
+interpreter = None
+input_details = None
+output_details = None
 labels = []
 model_error = None
 
+prediction_lock = threading.Lock()
+
 
 def load_ai_model():
-    global model, labels, model_error
+    global interpreter, input_details
+    global output_details, labels, model_error
 
     try:
-        if not os.path.exists(LABELS_PATH):
-            raise FileNotFoundError("Disease labels JSON not found")
-
-        with open(LABELS_PATH, encoding="utf-8") as f:
+        with open(LABELS_PATH, "r", encoding="utf-8") as f:
             labels = json.load(f)
 
         if not isinstance(labels, list) or len(labels) != 38:
             raise ValueError("Expected 38 disease labels")
 
         if not os.path.exists(MODEL_PATH):
-            print("Downloading trained AI model...")
+            raise FileNotFoundError("TFLite model not found")
 
-            urllib.request.urlretrieve(
-                MODEL_URL,
-                MODEL_PATH
-            )
-
-        print("Loading TensorFlow model...")
-
-        model = tf.keras.models.load_model(
-            MODEL_PATH,
-            compile=False
+        interpreter = tf.lite.Interpreter(
+            model_path=MODEL_PATH,
+            num_threads=1
         )
 
-        if model.output_shape[-1] != len(labels):
-            raise ValueError("Model output and labels do not match")
+        interpreter.allocate_tensors()
 
-        print("AI MODEL LOADED SUCCESSFULLY!")
-        print("Total classes:", len(labels))
+        input_details = interpreter.get_input_details()
+        output_details = interpreter.get_output_details()
+
+        if tuple(input_details[0]["shape"])[1:] != (160, 160, 3):
+            raise ValueError("Unexpected model input shape")
+
+        if output_details[0]["shape"][-1] != len(labels):
+            raise ValueError("Model output and labels mismatch")
+
+        print("TFLite MODEL LOADED SUCCESSFULLY!")
+        print("Input:", input_details[0]["shape"])
+        print("Classes:", len(labels))
 
     except Exception as exc:
-        model = None
         model_error = str(exc)
-        print("AI MODEL ERROR:", model_error)
+        interpreter = None
+        print("MODEL ERROR:", model_error)
 
 
 def format_label(label):
     if "___" in label:
         crop, disease = label.split("___", 1)
-        crop = crop.replace("_", " ")
-        disease = disease.replace("_", " ")
-        return crop, disease
+        return (
+            crop.replace("_", " "),
+            disease.replace("_", " ")
+        )
 
     return "Unknown", label.replace("_", " ")
 
 
-# Load model when service starts
 load_ai_model()
 
 
@@ -108,7 +104,7 @@ def home():
 def health():
     return jsonify({
         "status": "ok",
-        "model_loaded": model is not None,
+        "model_loaded": interpreter is not None,
         "classes": len(labels),
         "error": model_error
     })
@@ -117,7 +113,7 @@ def health():
 @app.post("/predict")
 def predict():
 
-    if model is None:
+    if interpreter is None:
         return jsonify({
             "error": "AI model is not loaded",
             "details": model_error
@@ -135,30 +131,29 @@ def predict():
             BytesIO(uploaded.read())
         ).convert("RGB")
 
-        image = image.resize(
-            (IMG_SIZE, IMG_SIZE)
-        )
+        image = image.resize((IMG_SIZE, IMG_SIZE))
 
-        array = np.asarray(
-            image,
-            dtype=np.float32
-        )
-
+        array = np.asarray(image, dtype=np.float32)
         array = np.expand_dims(array, axis=0)
 
-        # Original MobileNetV2 preprocessing
+        # Same preprocessing used during MobileNetV2 training
         array = preprocess_input(array)
 
-        predictions = model.predict(
-            array,
-            verbose=0
-        )[0]
+        with prediction_lock:
+            interpreter.set_tensor(
+                input_details[0]["index"],
+                array
+            )
+
+            interpreter.invoke()
+
+            predictions = interpreter.get_tensor(
+                output_details[0]["index"]
+            )[0]
 
         index = int(np.argmax(predictions))
 
-        label = labels[index]
-
-        crop, disease = format_label(label)
+        crop, disease = format_label(labels[index])
 
         confidence = float(predictions[index]) * 100
 
@@ -185,8 +180,8 @@ def predict():
             "top_predictions": top_predictions,
             "recommendations": [
                 "This is an AI screening result, not a confirmed diagnosis.",
-                "Check the plant symptoms and growing conditions.",
-                "Consult a local agriculture expert before applying treatment."
+                "Check plant symptoms and growing conditions.",
+                "Consult a local agriculture expert before treatment."
             ]
         })
 
